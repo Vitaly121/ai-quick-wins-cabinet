@@ -1,0 +1,26 @@
+window.demoRole='consultant';
+const demoState=window.initialDemo;
+const clone=x=>JSON.parse(JSON.stringify(x));
+const demoTime=()=>new Date().toISOString();
+function demoUser(){return demoState.users.find(u=>u.role===window.demoRole)}
+function demoEffect(c){const m=c.measurements[0];return m?{net_minutes:c.baseline_minutes-m.work-m.review,hours:Math.round((c.baseline_minutes-m.work-m.review)*m.volume*m.adoption/100/60*10)/10,quality_ok:m.quality>=c.baseline_quality,capacity_week:c.hourly_cost>0?Math.round((c.baseline_minutes-m.work-m.review)*m.volume*m.adoption/100/60*c.hourly_cost*100)/100:null}:null}
+window.demoApi=async(path,method,data)=>{
+ let u=demoUser(), manager=['admin','consultant'].includes(u.role), broad=manager||u.role==='sponsor';
+ if(path==='/api/config')return {demo:true};
+ if(path==='/api/context'){
+   let copy=clone(demoState);copy.user=u;copy.cards=copy.cards.filter(c=>broad||c.owner===u.id);
+   for(const c of copy.cards){c.effect=demoEffect(c);c.owner_name=demoState.users.find(x=>x.id===c.owner)?.display||'Сотрудник'}
+   if(!manager)copy.users=[];if(!broad)copy.program_log=[];copy.diagnostics=copy.diagnostics.filter(d=>broad||d.uid===u.id);copy.labs=copy.labs.filter(l=>l.uid===u.id);copy.demo=true;copy.csrf='demo';copy.server_day=localDay();return copy
+ }
+ if(method!=='POST'||u.role==='sponsor')throw Error('Доступно только чтение в этой роли.');
+ if(path==='/api/cards'&&manager){let id=Math.max(0,...demoState.cards.map(c=>c.id))+1;demoState.cards.push({...data,id,created:demoTime(),updated:demoTime(),owner_name:demoState.users.find(x=>x.id===data.owner)?.display,measurements:[],events:[{day:demoTime(),action:'Создана карточка (демо)',display:u.display}]});return {id}}
+ let m=path.match(/^\/api\/cards\/(\d+)\/(edit|measure)$/);
+ if(m){let c=demoState.cards.find(x=>x.id===Number(m[1]));if(!c||(!manager&&c.owner!==u.id))throw Error('Карточка недоступна.');if(m[2]==='edit'){
+   if(manager){if(c.measurements.length&&(c.baseline_minutes!==data.baseline_minutes||c.baseline_quality!==data.baseline_quality))throw Error('Исходные значения после замеров заблокированы.');Object.assign(c,data)}else Object.assign(c,{status:data.status,next:data.next,blocker:data.blocker});
+   c.events.unshift({day:demoTime(),action:'Карточка изменена (демо)',display:u.display})
+ }else{if(c.baseline_minutes<=0)throw Error('Сначала зафиксируйте положительную исходную трудоемкость.');if(!data.note?.trim()||data.note.length>2000)throw Error('Укажите метод замера.');if(c.measurements.some(x=>x.day===data.day))throw Error('Замер за этот день уже существует.');if(data.day>localDay())throw Error('Нельзя внести замер в будущем.');c.measurements.push({...data,card:c.id,uid:u.id});c.measurements.sort((a,b)=>b.day.localeCompare(a.day));c.events.unshift({day:demoTime(),action:'Добавлен замер '+data.day+' (демо)',display:u.display})}return {ok:true}}
+ if(path==='/api/diagnostics'&&(manager||data.kind==='Опрос сотрудников')){demoState.diagnostics.unshift({...data,uid:u.id,day:demoTime(),display:u.display});return {ok:true}}
+ if(path==='/api/program'&&manager){let logs=demoState.program_log||[];if(data.date>localDay())throw Error('Дата не должна быть в будущем.');if(data.kind==='Созвон'){if(![2,3].includes(data.month))throw Error('Созвоны в месяцах 2–3.');if(logs.filter(l=>l.kind==='Созвон').length>=4)throw Error('Лимит 4 созвона исчерпан.')}else if(logs.filter(l=>l.kind==='Экспертная поддержка').reduce((a,l)=>a+l.minutes,0)+data.minutes>600)throw Error('Лимит 10 часов исчерпан.');logs.unshift({...data,uid:u.id,display:u.display});demoState.program_log=logs;return {ok:true}}
+ if(path==='/api/labs'){demoState.labs.unshift({...data,uid:u.id,day:demoTime()});return {ok:true}}
+ throw Error('Операция недоступна в этой демороли.');
+};
