@@ -1,6 +1,11 @@
 window.demoRole='consultant';
 const demoState=window.initialDemo;
 const clone=x=>JSON.parse(JSON.stringify(x));
+// демо не стареет: все даты сдвигаются к сегодняшнему дню
+{const shift=Math.round((Date.parse(localDay())-Date.parse(demoState.server_day))/86400000);
+ const move=v=>new Date(Date.parse(v.slice(0,10))+shift*86400000).toISOString().slice(0,10)+v.slice(10);
+ const walk=o=>{for(const k in o){if(o[k]&&typeof o[k]==='object')walk(o[k]);else if(['day','due','created','updated','date'].includes(k)&&typeof o[k]==='string'&&/^\d{4}-\d\d-\d\d/.test(o[k]))o[k]=move(o[k])}};
+ if(shift)walk(demoState)}
 const demoTime=()=>new Date().toISOString();
 function demoUser(){return demoState.users.find(u=>u.role===window.demoRole)}
 function demoEffect(c){const m=c.measurements[0];return m?{net_minutes:c.baseline_minutes-m.work-m.review,hours:Math.round((c.baseline_minutes-m.work-m.review)*m.volume*m.adoption/100/60*10)/10,quality_ok:m.quality>=c.baseline_quality,capacity_week:c.hourly_cost>0?Math.round((c.baseline_minutes-m.work-m.review)*m.volume*m.adoption/100/60*c.hourly_cost*100)/100:null}:null}
