@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY, kind TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, card INTEGER REFERENCES cards(id), uid INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, action TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS labs(id INTEGER PRIMARY KEY, scenario TEXT NOT NULL, uid INTEGER NOT NULL REFERENCES users(id), response TEXT NOT NULL, day TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS program_log(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, group_name TEXT NOT NULL, month INTEGER NOT NULL, date TEXT NOT NULL, minutes INTEGER NOT NULL, note TEXT NOT NULL, uid INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, card INTEGER REFERENCES cards(id), title TEXT NOT NULL, detail TEXT NOT NULL, due TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Ждёт решения', comment TEXT NOT NULL DEFAULT '', uid INTEGER NOT NULL REFERENCES users(id), created TEXT NOT NULL, answered_by INTEGER REFERENCES users(id), answered TEXT NOT NULL DEFAULT '');
 '''
+VERDICTS=['Согласовано','Отклонено','Нужно уточнить']
 DATABASE=ROOT/'data'/'workspace.sqlite3'
 DEMO=False
 SECURE=False
@@ -47,6 +49,9 @@ def init():
     with db() as c:
         c.executescript(SCHEMA)
         if 'hourly_cost' not in [row['name'] for row in c.execute('PRAGMA table_info(cards)')]:c.execute('ALTER TABLE cards ADD COLUMN hourly_cost REAL NOT NULL DEFAULT 0')
+        have=[row['name'] for row in c.execute('PRAGMA table_info(cards)')]
+        for col,kind in (('confirmed_month','REAL NOT NULL DEFAULT 0'),('confirmed_note',"TEXT NOT NULL DEFAULT ''"),('confirmed_day',"TEXT NOT NULL DEFAULT ''")):
+            if col not in have:c.execute(f'ALTER TABLE cards ADD COLUMN {col} {kind}')
         c.execute('PRAGMA journal_mode=WAL')
     os.chmod(DATABASE,0o600)
 def pw_hash(password):
@@ -78,6 +83,10 @@ def seed():
             c.execute('INSERT INTO measurements(card,day,work,review,volume,quality,adoption,note,uid) VALUES(?,?,?,?,?,?,?,?,?)',(card,(dt.date.today()-dt.timedelta(days=7)).isoformat(),work,review,volume,q,adopt,note,uid))
         for kind,q,r in [('Стейкхолдеры','Какой эффект важен?','Сокращение трудоемкости с сохранением качества'),('ИТ/ИБ','Разрешенный стек?','Корпоративный ассистент; без записи в ERP'),('Опрос сотрудников','Какие операции повторяются?','Сравнение предложений, проверка договоров и счетов')]:
             c.execute('INSERT INTO diagnostics(kind,question,result,uid,day) VALUES(?,?,?,?,?)',(kind,q,r,3,now()))
+        c.execute('UPDATE cards SET confirmed_month=90000,confirmed_note=?,confirmed_day=? WHERE id=1',('Сокращён объём работ внешнего подрядчика, акт за прошлый месяц',today()))
+        soon=lambda n:(dt.date.today()+dt.timedelta(days=n)).isoformat()
+        for card,title,detail,due,status,comment,by,when in [(2,'Разрешить пилот на обезличенных договорах','Нужно 20 договоров без персональных данных. Без решения пилот стоит. Рекомендуем согласовать: данные не выходят из контура компании.',soon(3),'Ждёт решения','',None,''),(None,'Начать третью рабочую группу с проверки счетов','Второй вариант: ответы на вопросы сотрудников. Рекомендуем счета: объём больше, контрольная выборка уже готовится.',soon(6),'Ждёт решения','',None,''),(1,'Перевести сравнение предложений в постоянную работу','Качество 97% при базе 96%, время на операцию снизилось с 90 до 44 минут.',soon(-7),'Согласовано','Согласовано. Через месяц показать повторный замер.',4,now())]:
+            c.execute('INSERT INTO decisions(card,title,detail,due,status,comment,uid,created,answered_by,answered) VALUES(?,?,?,?,?,?,3,?,?,?)',(card,title,detail,due,status,comment,now(),by,when))
         c.execute('INSERT INTO events(card,uid,day,action) VALUES(1,3,?,?)',(now(),'Карточка создана в демонстрационном проекте'))
 def rowdict(r): return dict(r) if r else None
 def public_user(r): return {k:r[k] for k in ('id','login','display','role')}
@@ -118,12 +127,15 @@ def context(c,user):
         card['effect']=calc(card,card['measurements'][0] if card['measurements'] else None)
         card['events']=[dict(r) for r in c.execute('SELECT events.day,events.action,users.display FROM events JOIN users ON events.uid=users.id WHERE card=? ORDER BY events.id DESC LIMIT 50',(card['id'],))]
     diag_where=' WHERE diagnostics.uid=?' if user['role'] in ('owner','employee') else ''; diag_args=[user['id']] if diag_where else []; diagnostics=[dict(r) for r in c.execute('SELECT diagnostics.*,users.display FROM diagnostics JOIN users ON diagnostics.uid=users.id'+diag_where+' ORDER BY diagnostics.id DESC',diag_args)]
-    program_log=[dict(r) for r in c.execute('SELECT program_log.*,users.display FROM program_log JOIN users ON program_log.uid=users.id ORDER BY program_log.date DESC, program_log.id DESC')] if user['role'] in ('sponsor','admin','consultant') else []; return {'program_log':program_log,'user':public_user(user),'cards':cards,'users':[public_user(r) for r in c.execute('SELECT * FROM users ORDER BY display')] if user['role'] in MANAGE else [],'diagnostics':diagnostics,'labs':[dict(r) for r in c.execute('SELECT * FROM labs WHERE uid=? ORDER BY id DESC',(user['id'],))],'scenarios':SCENARIOS,'functions':FUNCTIONS,'statuses':STATUSES,'demo':DEMO,'server_day':today()}
+    program_log=[dict(r) for r in c.execute('SELECT program_log.*,users.display FROM program_log JOIN users ON program_log.uid=users.id ORDER BY program_log.date DESC, program_log.id DESC')] if user['role'] in ('sponsor','admin','consultant') else []
+    mine={x['id'] for x in cards};broad=user['role'] in ('sponsor','admin','consultant')
+    decisions=[dict(r) for r in c.execute("SELECT decisions.*,a.display AS author,b.display AS answered_name FROM decisions JOIN users a ON a.id=decisions.uid LEFT JOIN users b ON b.id=decisions.answered_by ORDER BY decisions.id DESC") if broad or r['card'] in mine]
+    return {'decisions':decisions,'program_log':program_log,'user':public_user(user),'cards':cards,'users':[public_user(r) for r in c.execute('SELECT * FROM users ORDER BY display')] if user['role'] in MANAGE else [],'diagnostics':diagnostics,'labs':[dict(r) for r in c.execute('SELECT * FROM labs WHERE uid=? ORDER BY id DESC',(user['id'],))],'scenarios':SCENARIOS,'functions':FUNCTIONS,'statuses':STATUSES,'demo':DEMO,'server_day':today()}
 def csvsafe(v):
     if not isinstance(v,str):return v
     return "'"+v if v.lstrip().startswith(('=','+','-','@')) or v.startswith(('\t','\r','\n')) else v
 class Handler(BaseHTTPRequestHandler):
-    server_version='QuickWins/0.4'; sys_version=''; timeout=15
+    server_version='QuickWins/0.5'; sys_version=''; timeout=15
     def log_message(self,fmt,*args): print(self.command,urlparse(self.path).path,file=sys.stderr)
     def respond(self,status,payload,typ='application/json; charset=utf-8',cookie=None,extra=None):
         data=json.dumps(payload,ensure_ascii=False).encode() if typ.startswith('application/json') else (payload if isinstance(payload,bytes) else payload.encode())
@@ -160,9 +172,9 @@ class Handler(BaseHTTPRequestHandler):
             if p=='/api/context':
                 ctx=context(c,user);ctx['csrf']=user['csrf'];return self.respond(200,ctx)
             if p=='/api/report.csv':
-                buf=io.StringIO();w=csv.writer(buf,delimiter=';');w.writerow(['Инициатива','Функция','Ответственный','Статус','Срок','Дата замера','Базовые мин.','Работа мин.','Проверка мин.','Объем/нед.','Использование %','Качество %','Часы/нед. (модель)','Стоимость часа сотрудника, ₽','Стоимость высвобожденного времени, ₽/нед.','Оговорка','Блокер'])
+                buf=io.StringIO();w=csv.writer(buf,delimiter=';');w.writerow(['Инициатива','Функция','Ответственный','Статус','Срок','Дата замера','Базовые мин.','Работа мин.','Проверка мин.','Объем/нед.','Использование %','Качество %','Часы/нед. (модель)','Стоимость часа сотрудника, ₽','Стоимость высвобожденного времени, ₽/нед.','Подтверждено финансами, ₽/мес.','Основание','Оговорка','Блокер'])
                 for card in context(c,user)['cards']:
-                    m=card['measurements'][0] if card['measurements'] else {};e=card['effect'];w.writerow([csvsafe(v) for v in [card['title'],card['function'],card['owner_name'],card['status'],card['due'],m.get('day',''),card['baseline_minutes'],m.get('work',''),m.get('review',''),m.get('volume',''),m.get('adoption',''),m.get('quality',''),e['hours'] if e and e['quality_ok'] else '',card['hourly_cost'] or '',e['capacity_week'] if e and e['quality_ok'] and e['capacity_week'] is not None else '', 'Сценарная оценка, не денежная экономия' if e and e['quality_ok'] else 'Качество ниже baseline или нет замера',card['blocker']]])
+                    m=card['measurements'][0] if card['measurements'] else {};e=card['effect'];w.writerow([csvsafe(v) for v in [card['title'],card['function'],card['owner_name'],card['status'],card['due'],m.get('day',''),card['baseline_minutes'],m.get('work',''),m.get('review',''),m.get('volume',''),m.get('adoption',''),m.get('quality',''),e['hours'] if e and e['quality_ok'] else '',card['hourly_cost'] or '',e['capacity_week'] if e and e['quality_ok'] and e['capacity_week'] is not None else '',card['confirmed_month'] or '',card['confirmed_note'],'Сценарная оценка, не денежная экономия' if e and e['quality_ok'] else 'Качество ниже baseline или нет замера',card['blocker']]])
                 return self.respond(200,'\ufeff'+buf.getvalue(),'text/csv; charset=utf-8',extra={'Content-Disposition':'attachment; filename="quick-wins-report.csv"'})
         self.error(404,'Не найдено.')
     def do_POST(self):
@@ -192,13 +204,40 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),user['csrf']):return self.error(403,'Недопустимый CSRF-токен.')
                 if p=='/api/logout':
                     c.execute('DELETE FROM sessions WHERE token=?',(user['token'],));c.commit();return self.respond(200,{'ok':True},cookie=self.cookie('',0))
-                if user['role']=='sponsor':return self.error(403,'Роль руководителя: только просмотр.')
+                match=re.fullmatch(r'/api/decisions/(\d+)/answer',p)
+                if match:
+                    # решает только руководитель со стороны заказчика, консультант не согласует сам себе
+                    if user['role']!='sponsor':return self.error(403,'Решение принимает руководитель.')
+                    c.execute('BEGIN IMMEDIATE');item=c.execute('SELECT * FROM decisions WHERE id=?',(int(match.group(1)),)).fetchone()
+                    if not item:return self.error(404,'Вопрос не найден.')
+                    if item['status'] in ('Согласовано','Отклонено'):return self.error(409,'Решение уже принято.')
+                    verdict=enumval(d,'verdict',VERDICTS);comment=textval(d,'comment',1000,verdict!='Согласовано')
+                    c.execute('UPDATE decisions SET status=?,comment=?,answered_by=?,answered=? WHERE id=?',(verdict,comment,user['id'],now(),item['id']))
+                    if item['card']:audit(c,item['card'],user,verdict+': '+item['title'])
+                    c.commit();return self.respond(200,{'ok':True})
+                if user['role']=='sponsor':return self.error(403,'Роль руководителя: просмотр и решения.')
                 if p=='/api/cards':
                     if user['role'] not in MANAGE:return self.error(403,'Создание карточек: консультант или администратор.')
                     vals=self.card_values(c,d)
                     cur=c.execute('INSERT INTO cards(title,function,owner,task,tool,data,criteria,status,due,baseline_minutes,baseline_quality,volume,blocker,next,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*vals[:14],now(),now()))
                     c.execute('UPDATE cards SET hourly_cost=? WHERE id=?',(vals[14],cur.lastrowid))
                     audit(c,cur.lastrowid,user,'Создана карточка');c.commit();return self.respond(201,{'id':cur.lastrowid})
+                if p=='/api/decisions':
+                    if user['role'] not in MANAGE:return self.error(403,'Вопрос на решение готовит консультант.')
+                    card=d.get('card') or None
+                    if card is not None and (type(card) is not int or not c.execute('SELECT 1 FROM cards WHERE id=?',(card,)).fetchone()):raise ValueError('Выберите инициативу из списка.')
+                    title=textval(d,'title',200,True)
+                    c.execute('INSERT INTO decisions(card,title,detail,due,uid,created) VALUES(?,?,?,?,?,?)',(card,title,textval(d,'detail',2000,True),dayval(d,'due'),user['id'],now()))
+                    if card:audit(c,card,user,'Запрошено решение: '+title)
+                    c.commit();return self.respond(201,{'ok':True})
+                match=re.fullmatch(r'/api/cards/(\d+)/confirm',p)
+                if match:
+                    id=int(match.group(1))
+                    if user['role'] not in MANAGE:return self.error(403,'Подтверждение вносит консультант по документу от финансов.')
+                    if not can_card(c,user,id,True):return self.error(404,'Инициатива не найдена.')
+                    month=number(d,'month',1e9);note=textval(d,'note',500,True)
+                    c.execute('UPDATE cards SET confirmed_month=?,confirmed_note=?,confirmed_day=?,updated=? WHERE id=?',(month,note,today(),now(),id))
+                    audit(c,id,user,f'Подтверждённый эффект: {month:.0f} ₽ в месяц. {note}');c.commit();return self.respond(200,{'ok':True})
                 match=re.fullmatch(r'/api/cards/(\d+)/(edit|measure)',p)
                 if match:
                     id=int(match.group(1));c.execute('BEGIN IMMEDIATE');card=can_card(c,user,id,True)

@@ -20,7 +20,9 @@ async function run(){
  assert.equal(ctx.cards[0].effect.hours,30.9);
  for(let i=0;i<4;i++)await post('/api/program',{kind:'Созвон',group_name:'Общее',month:2,date:'2026-12-26',minutes:60,note:'Общий созвон'});
  await assert.rejects(post('/api/program',{kind:'Созвон',group_name:'Группа 1',month:2,date:'2026-12-26',minutes:60,note:'Сверх пакета'}),/Лимит 4/);
+ await assert.rejects(post('/api/decisions/1/answer',{verdict:'Согласовано'}),/руководитель/);await post('/api/cards/2/confirm',{month:10,note:'Акт'});await assert.rejects(post('/api/cards/2/confirm',{month:10,note:''}),/основание/);await post('/api/decisions',{card:0,title:'Т',detail:'Д',due:'2027-01-10'});
  c.window.demoRole='sponsor';await assert.rejects(post('/api/cards/1/edit',{}),/только чтение/);
+ await assert.rejects(post('/api/decisions/1/answer',{verdict:'Отклонено',comment:''}),/Напишите/);await post('/api/decisions/1/answer',{verdict:'Согласовано',comment:''});await assert.rejects(post('/api/decisions/1/answer',{verdict:'Согласовано'}),/уже принято/);ctx=await c.window.demoApi('/api/context');assert.equal(ctx.decisions.length,4);assert.equal(ctx.cards[1].confirmed_month,10);
  c.window.demoRole='employee';ctx=await c.window.demoApi('/api/context');assert.deepEqual(Array.from(ctx.cards,x=>x.id),[3,4]);assert.equal(ctx.program_log.length,0);
  console.log('Demo adapter: financial calculation, required note, duplicate, group limit, sponsor/employee roles passed');
  let formValues={baseline:90,work:32.5,review:12,volume:60,adoption:68,rate:4000,baseline_quality:96,quality:97.5,monetize:0,cost:0},out={},form={checkValidity:()=>true};

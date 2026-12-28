@@ -4,7 +4,7 @@ const clone=x=>JSON.parse(JSON.stringify(x));
 // демо не стареет: все даты сдвигаются к сегодняшнему дню
 {const shift=Math.round((Date.parse(localDay())-Date.parse(demoState.server_day))/86400000);
  const move=v=>new Date(Date.parse(v.slice(0,10))+shift*86400000).toISOString().slice(0,10)+v.slice(10);
- const walk=o=>{for(const k in o){if(o[k]&&typeof o[k]==='object')walk(o[k]);else if(['day','due','created','updated','date'].includes(k)&&typeof o[k]==='string'&&/^\d{4}-\d\d-\d\d/.test(o[k]))o[k]=move(o[k])}};
+ const walk=o=>{for(const k in o){if(o[k]&&typeof o[k]==='object')walk(o[k]);else if(['day','due','created','updated','date','answered','confirmed_day'].includes(k)&&typeof o[k]==='string'&&/^\d{4}-\d\d-\d\d/.test(o[k]))o[k]=move(o[k])}};
  if(shift)walk(demoState)}
 const demoTime=()=>new Date().toISOString();
 function demoUser(){return demoState.users.find(u=>u.role===window.demoRole)}
@@ -15,10 +15,15 @@ window.demoApi=async(path,method,data)=>{
  if(path==='/api/context'){
    let copy=clone(demoState);copy.user=u;copy.cards=copy.cards.filter(c=>broad||c.owner===u.id);
    for(const c of copy.cards){c.effect=demoEffect(c);c.owner_name=demoState.users.find(x=>x.id===c.owner)?.display||'Сотрудник'}
-   if(!manager)copy.users=[];if(!broad)copy.program_log=[];copy.diagnostics=copy.diagnostics.filter(d=>broad||d.uid===u.id);copy.labs=copy.labs.filter(l=>l.uid===u.id);copy.demo=true;copy.csrf='demo';copy.server_day=localDay();return copy
+   if(!manager)copy.users=[];if(!broad)copy.program_log=[];copy.diagnostics=copy.diagnostics.filter(d=>broad||d.uid===u.id);copy.labs=copy.labs.filter(l=>l.uid===u.id);{const mine=new Set(copy.cards.map(c=>c.id));copy.decisions=copy.decisions.filter(d=>broad||mine.has(d.card))}copy.demo=true;copy.csrf='demo';copy.server_day=localDay();return copy
  }
+ const dm=path.match(/^\/api\/decisions\/(\d+)\/answer$/);
+ if(dm){if(u.role!=='sponsor')throw Error('Решение принимает руководитель.');const x=demoState.decisions.find(d=>d.id===Number(dm[1]));if(!x)throw Error('Вопрос не найден.');if(['Согласовано','Отклонено'].includes(x.status))throw Error('Решение уже принято.');if(!['Согласовано','Отклонено','Нужно уточнить'].includes(data.verdict))throw Error('Недопустимое значение: verdict');if(data.verdict!=='Согласовано'&&!data.comment?.trim())throw Error('Напишите, что изменить или почему нет.');Object.assign(x,{status:data.verdict,comment:data.comment||'',answered_by:u.id,answered_name:u.display,answered:demoTime()});const c=demoState.cards.find(c=>c.id===x.card);if(c)c.events.unshift({day:demoTime(),action:data.verdict+': '+x.title,display:u.display});return {ok:true}}
  if(method!=='POST'||u.role==='sponsor')throw Error('Доступно только чтение в этой роли.');
- if(path==='/api/cards'&&manager){let id=Math.max(0,...demoState.cards.map(c=>c.id))+1;demoState.cards.push({...data,id,created:demoTime(),updated:demoTime(),owner_name:demoState.users.find(x=>x.id===data.owner)?.display,measurements:[],events:[{day:demoTime(),action:'Создана карточка (демо)',display:u.display}]});return {id}}
+ if(path==='/api/decisions'&&manager){demoState.decisions.unshift({id:Math.max(0,...demoState.decisions.map(d=>d.id))+1,card:data.card||null,title:data.title,detail:data.detail,due:data.due,status:'Ждёт решения',comment:'',uid:u.id,author:u.display,created:demoTime(),answered_by:null,answered:'',answered_name:null});return {ok:true}}
+ const cf=path.match(/^\/api\/cards\/(\d+)\/confirm$/);
+ if(cf&&manager){const c=demoState.cards.find(x=>x.id===Number(cf[1]));if(!data.note?.trim())throw Error('Укажите документ или основание.');Object.assign(c,{confirmed_month:data.month,confirmed_note:data.note,confirmed_day:localDay()});c.events.unshift({day:demoTime(),action:'Подтверждённый эффект: '+data.month+' ₽ в месяц (демо)',display:u.display});return {ok:true}}
+ if(path==='/api/cards'&&manager){let id=Math.max(0,...demoState.cards.map(c=>c.id))+1;demoState.cards.push({confirmed_month:0,confirmed_note:'',confirmed_day:'',...data,id,created:demoTime(),updated:demoTime(),owner_name:demoState.users.find(x=>x.id===data.owner)?.display,measurements:[],events:[{day:demoTime(),action:'Создана карточка (демо)',display:u.display}]});return {id}}
  let m=path.match(/^\/api\/cards\/(\d+)\/(edit|measure)$/);
  if(m){let c=demoState.cards.find(x=>x.id===Number(m[1]));if(!c||(!manager&&c.owner!==u.id))throw Error('Карточка недоступна.');if(m[2]==='edit'){
    if(manager){if(c.measurements.length&&(c.baseline_minutes!==data.baseline_minutes||c.baseline_quality!==data.baseline_quality))throw Error('Исходные значения после замеров заблокированы.');Object.assign(c,data)}else Object.assign(c,{status:data.status,next:data.next,blocker:data.blocker});

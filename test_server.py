@@ -34,6 +34,21 @@ class AppTests(unittest.TestCase):
     def test_auth(self):
         cl=urllib.request.build_opener();self.req(cl,'/api/context',expect=401);self.req(cl,'/api/login',{'login':'consultant','password':'wrong'},expect=401)
         self.req(cl,'/',raw=True)
+    def test_decisions_and_confirmed(self):
+        con,x=self.client('consultant');spo,y=self.client('sponsor');own,z=self.client('owner');emp,w=self.client('employee')
+        self.assertEqual(len(x['decisions']),3);self.assertEqual({d['card'] for d in z['decisions']},{1,2});self.assertEqual(w['decisions'],[])
+        q={'card':2,'title':'Вопрос','detail':'Почему важно','due':'2030-01-10'}
+        self.req(own,'/api/decisions',q,z['csrf'],403);self.req(spo,'/api/decisions',q,y['csrf'],403);self.req(con,'/api/decisions',q,'bad',403)
+        for bad in ({**q,'card':999},{**q,'card':'2'},{**q,'title':''},{**q,'due':'скоро'}):self.req(con,'/api/decisions',bad,x['csrf'],400)
+        self.req(con,'/api/decisions',q,x['csrf'],201);id=self.req(spo,'/api/context')['decisions'][0]['id'];path=f'/api/decisions/{id}/answer'
+        self.req(con,path,{'verdict':'Согласовано'},x['csrf'],403);self.req(spo,path,{'verdict':'Отклонено','comment':''},y['csrf'],400);self.req(spo,path,{'verdict':'Да'},y['csrf'],400)
+        self.req(spo,path,{'verdict':'Нужно уточнить','comment':'Сколько документов?'},y['csrf']);self.req(spo,path,{'verdict':'Согласовано','comment':''},y['csrf']);self.req(spo,path,{'verdict':'Отклонено','comment':'Поздно'},y['csrf'],409)
+        self.req(spo,'/api/decisions/999/answer',{'verdict':'Согласовано'},y['csrf'],404)
+        done=self.req(con,'/api/context');self.assertEqual(done['decisions'][0]['status'],'Согласовано');self.assertIn('Согласовано: Вопрос',[e['action'] for e in done['cards'][1]['events']])
+        good={'month':50000,'note':'Акт'};self.req(own,'/api/cards/1/confirm',good,z['csrf'],403);self.req(spo,'/api/cards/1/confirm',good,y['csrf'],403)
+        for bad in ({'month':-1,'note':'Акт'},{'month':1,'note':''},{'month':'1','note':'Акт'}):self.req(con,'/api/cards/3/confirm',bad,x['csrf'],400)
+        self.req(con,'/api/cards/3/confirm',good,x['csrf']);self.assertEqual(self.req(con,'/api/context')['cards'][2]['confirmed_month'],50000)
+        self.assertIn('Подтверждено финансами',self.req(con,'/api/report.csv',raw=True).decode())
     def test_consultant_and_employee(self):
         cl,x=self.client('consultant');self.assertEqual(len(x['cards']),4)
         self.req(cl,'/api/diagnostics',{'kind':'Рабочая группа','question':'Вопрос теста','result':'Ответ'},expect=403)
