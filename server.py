@@ -222,6 +222,16 @@ class Handler(BaseHTTPRequestHandler):
                     cur=c.execute('INSERT INTO cards(title,function,owner,task,tool,data,criteria,status,due,baseline_minutes,baseline_quality,volume,blocker,next,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*vals[:14],now(),now()))
                     c.execute('UPDATE cards SET hourly_cost=? WHERE id=?',(vals[14],cur.lastrowid))
                     audit(c,cur.lastrowid,user,'Создана карточка');c.commit();return self.respond(201,{'id':cur.lastrowid})
+                match=re.fullmatch(r'/api/decisions/(\d+)/reply',p)
+                if match:
+                    if user['role'] not in MANAGE:return self.error(403,'Уточнение вносит консультант.')
+                    c.execute('BEGIN IMMEDIATE');item=c.execute('SELECT * FROM decisions WHERE id=?',(int(match.group(1)),)).fetchone()
+                    if not item:return self.error(404,'Вопрос не найден.')
+                    if item['status']!='Нужно уточнить':return self.error(409,'Уточнение по этому вопросу не запрошено.')
+                    text=textval(d,'reply',1000,True);due=dayval(d,'due')
+                    c.execute("UPDATE decisions SET status='Ждёт решения',detail=?,due=?,comment='' WHERE id=?",(item['detail']+'\n\nВопрос руководителя: '+item['comment']+'\nУточнение: '+text,due,item['id']))
+                    if item['card']:audit(c,item['card'],user,'Дано уточнение: '+item['title'])
+                    c.commit();return self.respond(200,{'ok':True})
                 if p=='/api/decisions':
                     if user['role'] not in MANAGE:return self.error(403,'Вопрос на решение готовит консультант.')
                     card=d.get('card') or None
