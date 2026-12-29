@@ -80,7 +80,7 @@ class AppTests(unittest.TestCase):
     def test_program_limits(self):
         # лимиты берутся из настроек проекта: проверяем два набора
         cl,x=self.client('consultant');csrf=x['csrf'];p=x['project'];base={'kind':'Встреча','group_name':'Группа 1','month':1,'date':server.today(),'minutes':60,'note':'Тестовая встреча'}
-        self.assertEqual((p['groups'],p['calls'],p['hours']),(3,6,10))
+        self.assertEqual((p['groups'],p['calls'],p['hours']),(3,4,10))
         before=len(x['program_log']);calls=sum(l['kind']=='Встреча' for l in x['program_log'])
         save=lambda **k:self.req(cl,'/api/project',{**p,**k},csrf)
         save(calls=calls+1,hours=2,groups=1)

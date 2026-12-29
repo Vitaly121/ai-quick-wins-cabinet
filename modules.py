@@ -8,7 +8,7 @@ PRODUCTS={
  'Стандарт':['home','diagnostics','itprep','session','docs','cards','materials','report'],
  'Комплекс':['home','diagnostics','itprep','session','docs','cards','support','materials','report']}
 # лимиты сопровождения задаются в настройках проекта, здесь только значения для нового проекта
-PROJECT={'client':'','product':'Комплекс','session':'','groups':3,'calls':6,'hours':10}
+PROJECT={'client':'','product':'Комплекс','session':'','groups':3,'calls':4,'hours':10}
 CHECKS=[
  ('place','Где обрабатываются данные','Облако, контур компании или смешанный вариант'),
  ('backup','Резервирование','Где хранятся копии и кто за них отвечает'),
