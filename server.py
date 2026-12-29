@@ -4,18 +4,13 @@ import argparse, contextlib, csv, datetime as dt, getpass, hashlib, hmac, http.c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+import modules
 ROOT=Path(__file__).parent.resolve()
 ROLES=['employee','owner','consultant','sponsor','admin']
 MANAGE={'consultant','admin'}
-STATUSES=['Идея','Диагностика','Готово к пилоту','Пилот','В работе','Заблокировано','Завершено']
+STATUSES=['Идея','Подготовка','Проба','В работе','Остановлено','Завершено']
 FUNCTIONS=['Финансы','Закупки','Юридическая функция','HR','ИТ и внутренний сервис','Другое']
-SCENARIOS=[
- {"id":"procure","function":"Закупки","name":"Сравнение коммерческих предложений","input":"3–10 предложений (PDF/XLSX), критерии отбора.","output":"Таблица цен, сроков, условий и отклонений с источниками.","test":"10 тестовых подборок; все ключевые условия подтверждены источником; решение о выборе принимает специалист.","fit":"Без записи в ERP; ручная загрузка обезличенных файлов.","weeks":2,"exercise":"Сравните поставщиков А: 120 тыс., 14 дн., аванс 30%; Б: 115 тыс., 21 дн., аванс 50%; В: 125 тыс., 10 дн., оплата по факту. Критерии: срок ≤14 дн., лимит 130 тыс.","answer":"А и В проходят срок и бюджет. Б дешевле, но не проходит срок. Сверьте НДС, цену доставки, полноту данных и не принимайте закупочное решение автоматически."},
- {"id":"legal","function":"Юридическая функция","name":"Извлечение обязательств из договора","input":"Обезличенные договоры и чек-лист.","output":"Обязательства, сроки, риски, цитаты с номерами пунктов.","test":"20 документов; не менее 95% обязательных полей; эксперт подтверждает риски.","fit":"Поиск по тексту; окончательное решение юриста.","weeks":3,"exercise":"Договор: поставка до 20-го, оплата в течение 10 рабочих дней после акта. За просрочку поставки штраф 0,1%/день.","answer":"Выделите три обязательства: поставка к 20-му, оплата от акта (10 рабочих дней), штраф за просрочку. Не придумывайте дату акта или договорную сумму."},
- {"id":"invoice","function":"Финансы","name":"Предварительная проверка счета","input":"Обезличенные счета, реквизиты заказа и чек-лист.","output":"Отмеченные расхождения и пакет на проверку бухгалтеру.","test":"30 счетов; все критические расхождения обнаружены; никаких автоплатежей.","fit":"Без интеграции с банк-клиентом и без записи в учет.","weeks":3,"exercise":"Счет: количество 12, цена 1 000, итог 13 000. Заказ: 12 шт. по 1 000.","answer":"Расчет 12 000. Итог счета выше на 1 000; проверьте НДС/сборы, не утверждайте платеж."},
- {"id":"hr","function":"HR","name":"Подготовка ответа по внутренним политикам","input":"Утвержденные FAQ и регламенты без персональных данных.","output":"Ответ с ссылкой на документ и передачей сложного случая HR.","test":"20 вопросов; 95% корректных ссылок; неизвестное направляется HR.","fit":"Только утвержденные документы; не принимать кадровых решений.","weeks":2,"exercise":"Регламент: командировка согласуется руководителем за 5 рабочих дней. Сотрудник спрашивает, можно ли купить билет завтра.","answer":"Уточните дату поездки и наличие согласования. Сошлитесь на правило пяти рабочих дней, при исключении направьте к руководителю."},
- {"id":"it","function":"ИТ и внутренний сервис","name":"Классификация обращений в службу поддержки","input":"Синтетические заявки, категории и матрица маршрутизации.","output":"Категория, приоритет, рекомендуемое действие и эскалация.","test":"25 заявок; 90% корректной классификации; критические исключения передаются человеку.","fit":"Рекомендации без изменения настроек и учетных записей.","weeks":2,"exercise":"Заявка: «После обновления не открывается CRM, проблема только у одного сотрудника».","answer":"Категория: доступность приложения; уточнить ошибку, устройство, статус остальных пользователей. Не менять права без согласования."}
-]
+SCENARIOS=json.loads((ROOT/'scenarios.json').read_text(encoding='utf8'))
 SCHEMA='''
 CREATE TABLE IF NOT EXISTS workspace_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, display TEXT NOT NULL, role TEXT NOT NULL, pw TEXT NOT NULL);
@@ -52,7 +47,9 @@ def init():
         have=[row['name'] for row in c.execute('PRAGMA table_info(cards)')]
         for col,kind in (('confirmed_month','REAL NOT NULL DEFAULT 0'),('confirmed_note',"TEXT NOT NULL DEFAULT ''"),('confirmed_day',"TEXT NOT NULL DEFAULT ''")):
             if col not in have:c.execute(f'ALTER TABLE cards ADD COLUMN {col} {kind}')
-        c.execute('PRAGMA journal_mode=WAL')
+        modules.migrate(c);c.execute("UPDATE program_log SET kind='Встреча' WHERE kind='Созвон'")
+        for a,b in (('procure','supplier'),('legal','obligation'),('hr','policy'),('it','support')):c.execute('UPDATE labs SET scenario=? WHERE scenario=?',(b,a))
+        c.commit();c.execute('PRAGMA journal_mode=WAL')
     os.chmod(DATABASE,0o600)
 def pw_hash(password):
     salt=secrets.token_hex(16)
@@ -72,22 +69,23 @@ def seed():
         c.execute("INSERT INTO workspace_meta(key,value) VALUES('demo','1')")
         cards=[
           ('Сравнение предложений поставщиков','Закупки',2,'Сопоставить предложения с критериями и выделить отклонения','Корпоративный ИИ-ассистент','Обезличенные PDF/XLSX; согласование ИТ','10 тестов; все ключевые условия подтверждены','В работе',90,96,60,'','Сверить выборку и правила оценки'),
-          ('Контроль обязательств по договорам','Юридическая функция',2,'Выделить дату, обязательство, штраф','Корпоративный чат','Синтетические договоры, чек-лист','20 документов; 95% полноты','Пилот',60,97,30,'Ожидается согласование данных','Назначить встречу с ИБ'),
-          ('Проверка входящего счета','Финансы',1,'Сверить реквизиты и суммы по чек-листу','Разрешенный ассистент','Тестовые счета/заказы','30 счетов; все критичные ошибки','Готово к пилоту',45,99,120,'','Подготовить контрольную выборку'),
-          ('Ответы на вопросы сотрудников','HR',1,'Подготовить ответы со ссылками на регламент','Корпоративный поиск','Утвержденный FAQ','20 вопросов; 95% верных ссылок','Диагностика',30,95,80,'Неполная база FAQ','Уточнить владельца документов')
+          ('Контроль обязательств по договорам','Юридическая функция',2,'Выделить дату, обязательство, штраф','Корпоративный чат','Синтетические договоры, чек-лист','20 документов; 95% полноты','Проба',60,97,30,'Ожидается согласование данных','Назначить встречу с ИБ'),
+          ('Проверка входящего счета','Финансы',1,'Сверить реквизиты и суммы по чек-листу','Разрешенный ассистент','Тестовые счета/заказы','30 счетов; все критичные ошибки','Подготовка',45,99,120,'','Подготовить контрольную выборку'),
+          ('Ответы на вопросы сотрудников','HR',1,'Подготовить ответы со ссылками на регламент','Корпоративный поиск','Утвержденный FAQ','20 вопросов; 95% верных ссылок','Подготовка',30,95,80,'Неполная база FAQ','Уточнить владельца документов')
         ]
         for title,fn,owner,task,tool,data,criteria,status,baseline,q,v,block,next_ in cards:
             c.execute('INSERT INTO cards(title,function,owner,task,tool,data,criteria,status,due,baseline_minutes,baseline_quality,volume,blocker,next,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(title,fn,owner,task,tool,data,criteria,status,(dt.date.today()+dt.timedelta(days=45)).isoformat(),baseline,q,v,block,next_,now(),now()))
         c.execute('UPDATE cards SET hourly_cost=4000 WHERE id IN (1,2)');c.execute('UPDATE cards SET hourly_cost=2500 WHERE id IN (3,4)')
-        for card,work,review,volume,q,adopt,note,uid in [(1,32,12,60,97,68,'Проверка на 10 обезличенных операциях',2),(2,35,20,30,96,35,'Пилот, требуется сверка юристом',2)]:
+        for card,work,review,volume,q,adopt,note,uid in [(1,32,12,60,97,68,'Проверка на 10 обезличенных операциях',2),(2,35,20,30,96,35,'Проба, нужна сверка юристом',2)]:
             c.execute('INSERT INTO measurements(card,day,work,review,volume,quality,adoption,note,uid) VALUES(?,?,?,?,?,?,?,?,?)',(card,(dt.date.today()-dt.timedelta(days=7)).isoformat(),work,review,volume,q,adopt,note,uid))
-        for kind,q,r in [('Стейкхолдеры','Какой эффект важен?','Сокращение трудоемкости с сохранением качества'),('ИТ/ИБ','Разрешенный стек?','Корпоративный ассистент; без записи в ERP'),('Опрос сотрудников','Какие операции повторяются?','Сравнение предложений, проверка договоров и счетов')]:
+        for kind,q,r in [('Руководители','Какой эффект важен?','Сокращение трудоемкости с сохранением качества'),('ИТ/ИБ','Разрешенный стек?','Корпоративный ассистент; без записи в ERP'),('Опрос сотрудников','Какие операции повторяются?','Сравнение предложений, проверка договоров и счетов')]:
             c.execute('INSERT INTO diagnostics(kind,question,result,uid,day) VALUES(?,?,?,?,?)',(kind,q,r,3,now()))
         c.execute('UPDATE cards SET confirmed_month=90000,confirmed_note=?,confirmed_day=? WHERE id=1',('Сокращён объём работ внешнего подрядчика, акт за прошлый месяц',today()))
         soon=lambda n:(dt.date.today()+dt.timedelta(days=n)).isoformat()
-        for card,title,detail,due,status,comment,by,when in [(2,'Разрешить пилот на обезличенных договорах','Нужно 20 договоров без персональных данных. Без решения пилот стоит. Рекомендуем согласовать: данные не выходят из контура компании.',soon(3),'Ждёт решения','',None,''),(None,'Начать третью рабочую группу с проверки счетов','Второй вариант: ответы на вопросы сотрудников. Рекомендуем счета: объём больше, контрольная выборка уже готовится.',soon(6),'Ждёт решения','',None,''),(1,'Перевести сравнение предложений в постоянную работу','Качество 97% при базе 96%, время на операцию снизилось с 90 до 44 минут.',soon(-7),'Согласовано','Согласовано. Через месяц показать повторный замер.',4,now())]:
+        for card,title,detail,due,status,comment,by,when in [(2,'Разрешить пробу на обезличенных договорах','Нужно 20 договоров без персональных данных. Без решения проба стоит. Рекомендуем согласовать: данные не выходят из контура компании.',soon(3),'Ждёт решения','',None,''),(None,'Начать третью рабочую группу с проверки счетов','Второй вариант: ответы на вопросы сотрудников. Рекомендуем счета: объём больше, контрольная выборка уже готовится.',soon(6),'Ждёт решения','',None,''),(1,'Перевести сравнение предложений в постоянную работу','Качество 97% при исходных 96%, время на операцию снизилось с 90 до 44 минут.',soon(-7),'Согласовано','Согласовано. Через месяц показать повторный замер.',4,now())]:
             c.execute('INSERT INTO decisions(card,title,detail,due,status,comment,uid,created,answered_by,answered) VALUES(?,?,?,?,?,?,3,?,?,?)',(card,title,detail,due,status,comment,now(),by,when))
         c.execute('INSERT INTO events(card,uid,day,action) VALUES(1,3,?,?)',(now(),'Карточка создана в демонстрационном проекте'))
+        modules.seed(sys.modules[__name__],c)
 def rowdict(r): return dict(r) if r else None
 def public_user(r): return {k:r[k] for k in ('id','login','display','role')}
 def textval(d,k,maxlen=2000,required=False):
@@ -130,12 +128,12 @@ def context(c,user):
     program_log=[dict(r) for r in c.execute('SELECT program_log.*,users.display FROM program_log JOIN users ON program_log.uid=users.id ORDER BY program_log.date DESC, program_log.id DESC')] if user['role'] in ('sponsor','admin','consultant') else []
     mine={x['id'] for x in cards};broad=user['role'] in ('sponsor','admin','consultant')
     decisions=[dict(r) for r in c.execute("SELECT decisions.*,a.display AS author,b.display AS answered_name FROM decisions JOIN users a ON a.id=decisions.uid LEFT JOIN users b ON b.id=decisions.answered_by ORDER BY decisions.id DESC") if broad or r['card'] in mine]
-    return {'decisions':decisions,'program_log':program_log,'user':public_user(user),'cards':cards,'users':[public_user(r) for r in c.execute('SELECT * FROM users ORDER BY display')] if user['role'] in MANAGE else [],'diagnostics':diagnostics,'labs':[dict(r) for r in c.execute('SELECT * FROM labs WHERE uid=? ORDER BY id DESC',(user['id'],))],'scenarios':SCENARIOS,'functions':FUNCTIONS,'statuses':STATUSES,'demo':DEMO,'server_day':today()}
+    return modules.extra(sys.modules[__name__],c,user,{'decisions':decisions,'program_log':program_log,'user':public_user(user),'cards':cards,'users':[public_user(r) for r in c.execute('SELECT * FROM users ORDER BY display')] if user['role'] in MANAGE else [],'diagnostics':diagnostics,'labs':[dict(r) for r in c.execute('SELECT * FROM labs WHERE uid=? ORDER BY id DESC',(user['id'],))],'scenarios':SCENARIOS,'functions':FUNCTIONS,'statuses':STATUSES,'demo':DEMO,'server_day':today()})
 def csvsafe(v):
     if not isinstance(v,str):return v
     return "'"+v if v.lstrip().startswith(('=','+','-','@')) or v.startswith(('\t','\r','\n')) else v
 class Handler(BaseHTTPRequestHandler):
-    server_version='QuickWins/0.5'; sys_version=''; timeout=15
+    server_version='QuickWins/0.6'; sys_version=''; timeout=15
     def log_message(self,fmt,*args): print(self.command,urlparse(self.path).path,file=sys.stderr)
     def respond(self,status,payload,typ='application/json; charset=utf-8',cookie=None,extra=None):
         data=json.dumps(payload,ensure_ascii=False).encode() if typ.startswith('application/json') else (payload if isinstance(payload,bytes) else payload.encode())
@@ -156,25 +154,30 @@ class Handler(BaseHTTPRequestHandler):
     def body_json(self):
         if self.headers.get_content_type()!='application/json':raise ValueError('Ожидается JSON.')
         l=int(self.headers.get('Content-Length','0'))
-        if not 0<l<=32768:raise ValueError('Размер запроса вне допустимого диапазона.')
+        if not 0<l<=131072:raise ValueError('Размер запроса вне допустимого диапазона.')
         d=json.loads(self.rfile.read(l))
         if not isinstance(d,dict):raise ValueError('Ожидается объект JSON.')
         return d
     def do_GET(self):
         p=urlparse(self.path).path
-        files={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8'),'/app.js':('app.js','application/javascript; charset=utf-8')}
+        files={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css; charset=utf-8'),'/sections.js':('sections.js','application/javascript; charset=utf-8'),'/app.js':('app.js','application/javascript; charset=utf-8')}
+        if re.fullmatch(r'/s/[A-Za-z0-9_-]{16,40}',p):p='/'
         if p in files:
             name,typ=files[p];return self.respond(200,(ROOT/name).read_bytes(),typ)
         if p=='/api/config':return self.respond(200,{'demo':DEMO})
+        m=re.fullmatch(r'/api/survey/([A-Za-z0-9_-]{16,40})',p)
+        if m:
+            with db() as c:opened=c.execute('SELECT 1 FROM surveys WHERE token=? AND open=1',(m[1],)).fetchone()
+            return self.respond(200,{'form':modules.SURVEY,'functions':FUNCTIONS}) if opened else self.error(404,'Опрос закрыт или ссылка неверная.')
         with db() as c:
             user=self.session(c)
             if not user:return self.error(401,'Войдите в систему.')
             if p=='/api/context':
                 ctx=context(c,user);ctx['csrf']=user['csrf'];return self.respond(200,ctx)
             if p=='/api/report.csv':
-                buf=io.StringIO();w=csv.writer(buf,delimiter=';');w.writerow(['Инициатива','Функция','Ответственный','Статус','Срок','Дата замера','Базовые мин.','Работа мин.','Проверка мин.','Объем/нед.','Использование %','Качество %','Часы/нед. (модель)','Стоимость часа сотрудника, ₽','Стоимость высвобожденного времени, ₽/нед.','Подтверждено финансами, ₽/мес.','Основание','Оговорка','Блокер'])
+                buf=io.StringIO();w=csv.writer(buf,delimiter=';');w.writerow(['Инициатива','Функция','Ответственный','Статус','Срок','Дата замера','Базовые мин.','Работа мин.','Проверка мин.','Объем/нед.','Использование %','Качество %','Часы/нед. (модель)','Стоимость часа сотрудника, ₽','Стоимость высвобожденного времени, ₽/нед.','Подтверждено финансами, ₽/мес.','Основание','Оговорка','Препятствие','План, мин.','План использования %'])
                 for card in context(c,user)['cards']:
-                    m=card['measurements'][0] if card['measurements'] else {};e=card['effect'];w.writerow([csvsafe(v) for v in [card['title'],card['function'],card['owner_name'],card['status'],card['due'],m.get('day',''),card['baseline_minutes'],m.get('work',''),m.get('review',''),m.get('volume',''),m.get('adoption',''),m.get('quality',''),e['hours'] if e and e['quality_ok'] else '',card['hourly_cost'] or '',e['capacity_week'] if e and e['quality_ok'] and e['capacity_week'] is not None else '',card['confirmed_month'] or '',card['confirmed_note'],'Сценарная оценка, не денежная экономия' if e and e['quality_ok'] else 'Качество ниже baseline или нет замера',card['blocker']]])
+                    m=card['measurements'][0] if card['measurements'] else {};e=card['effect'];w.writerow([csvsafe(v) for v in [card['title'],card['function'],card['owner_name'],card['status'],card['due'],m.get('day',''),card['baseline_minutes'],m.get('work',''),m.get('review',''),m.get('volume',''),m.get('adoption',''),m.get('quality',''),e['hours'] if e and e['quality_ok'] else '',card['hourly_cost'] or '',e['capacity_week'] if e and e['quality_ok'] and e['capacity_week'] is not None else '',card['confirmed_month'] or '',card['confirmed_note'],'Сценарная оценка, не денежная экономия' if e and e['quality_ok'] else 'Качество ниже исходного или нет замера',card['blocker'],card['plan_minutes'] or '',card['plan_adoption'] or '']])
                 return self.respond(200,'\ufeff'+buf.getvalue(),'text/csv; charset=utf-8',extra={'Content-Disposition':'attachment; filename="quick-wins-report.csv"'})
         self.error(404,'Не найдено.')
     def do_POST(self):
@@ -199,6 +202,15 @@ class Handler(BaseHTTPRequestHandler):
                     with LOCK:ATTEMPTS.pop(ip,None)
                     token=secrets.token_hex(32);csrf=secrets.token_hex(32);c.execute('DELETE FROM sessions WHERE expires<?',(int(t),));c.execute('INSERT INTO sessions VALUES(?,?,?,?)',(hashlib.sha256(token.encode()).hexdigest(),u['id'],csrf,int(t)+43200))
                     c.commit();return self.respond(200,{'ok':True},cookie=self.cookie(token,43200))
+                m=re.fullmatch(r'/api/survey/([A-Za-z0-9_-]{16,40})',p)
+                if m:
+                    # анкета открыта без входа: ограничиваем частоту с одного адреса, адрес не сохраняем
+                    with LOCK:
+                        t=time.time();key='s'+self.client_address[0];prev=[x for x in ATTEMPTS.get(key,[]) if t-x<600]
+                        if len(prev)>=300:return self.error(429,'Слишком много ответов подряд. Повторите через 10 минут.')
+                        ATTEMPTS[key]=prev+[t]
+                    if not modules.take_answer(sys.modules[__name__],c,m[1],d):return self.error(404,'Опрос закрыт или ссылка неверная.')
+                    c.commit();return self.respond(201,{'ok':True})
                 user=self.session(c)
                 if not user:return self.error(401,'Войдите в систему.')
                 if not hmac.compare_digest(self.headers.get('X-CSRF-Token',''),user['csrf']):return self.error(403,'Недопустимый CSRF-токен.')
@@ -215,12 +227,13 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('UPDATE decisions SET status=?,comment=?,answered_by=?,answered=? WHERE id=?',(verdict,comment,user['id'],now(),item['id']))
                     if item['card']:audit(c,item['card'],user,verdict+': '+item['title'])
                     c.commit();return self.respond(200,{'ok':True})
+                if modules.post(sys.modules[__name__],self,c,user,p,d):return
                 if user['role']=='sponsor':return self.error(403,'Роль руководителя: просмотр и решения.')
                 if p=='/api/cards':
                     if user['role'] not in MANAGE:return self.error(403,'Создание карточек: консультант или администратор.')
                     vals=self.card_values(c,d)
                     cur=c.execute('INSERT INTO cards(title,function,owner,task,tool,data,criteria,status,due,baseline_minutes,baseline_quality,volume,blocker,next,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(*vals[:14],now(),now()))
-                    c.execute('UPDATE cards SET hourly_cost=? WHERE id=?',(vals[14],cur.lastrowid))
+                    c.execute('UPDATE cards SET hourly_cost=?,plan_minutes=?,plan_adoption=? WHERE id=?',(*vals[14:],cur.lastrowid))
                     audit(c,cur.lastrowid,user,'Создана карточка');c.commit();return self.respond(201,{'id':cur.lastrowid})
                 match=re.fullmatch(r'/api/decisions/(\d+)/reply',p)
                 if match:
@@ -256,23 +269,25 @@ class Handler(BaseHTTPRequestHandler):
                         if user['role'] in MANAGE:
                             vals=self.card_values(c,d)
                             if c.execute('SELECT 1 FROM measurements WHERE card=? LIMIT 1',(id,)).fetchone() and (vals[9]!=card['baseline_minutes'] or vals[10]!=card['baseline_quality']):return self.error(409,'Исходный замер после добавления наблюдений заблокирован.')
-                            c.execute('UPDATE cards SET title=?,function=?,owner=?,task=?,tool=?,data=?,criteria=?,status=?,due=?,baseline_minutes=?,baseline_quality=?,volume=?,blocker=?,next=?,updated=? WHERE id=?',(*vals[:14],now(),id));c.execute('UPDATE cards SET hourly_cost=? WHERE id=?',(vals[14],id))
+                            c.execute('UPDATE cards SET title=?,function=?,owner=?,task=?,tool=?,data=?,criteria=?,status=?,due=?,baseline_minutes=?,baseline_quality=?,volume=?,blocker=?,next=?,updated=? WHERE id=?',(*vals[:14],now(),id));c.execute('UPDATE cards SET hourly_cost=?,plan_minutes=?,plan_adoption=? WHERE id=?',(*vals[14:],id))
                         else:
                             c.execute('UPDATE cards SET status=?,blocker=?,next=?,updated=? WHERE id=?',(enumval(d,'status',STATUSES),textval(d,'blocker'),textval(d,'next'),now(),id))
                         audit(c,id,user,'Обновлена карточка и план');c.commit();return self.respond(200,{'ok':True})
                     day=dayval(d,'day')
-                    if card['baseline_minutes']<=0:raise ValueError('Сначала зафиксируйте положительную исходную трудоемкость.')
+                    if card['baseline_minutes']<=0:raise ValueError('Сначала укажите исходное время операции в карточке.')
                     if day>today():raise ValueError('Дата замера не должна быть в будущем.')
                     c.execute('INSERT INTO measurements(card,day,work,review,volume,quality,adoption,note,uid) VALUES(?,?,?,?,?,?,?,?,?)',(id,day,number(d,'work',100000),number(d,'review',100000),number(d,'volume'),number(d,'quality',100),number(d,'adoption',100),textval(d,'note',2000,True),user['id']))
                     audit(c,id,user,'Добавлен замер '+day);c.commit();return self.respond(201,{'ok':True})
                 if p=='/api/diagnostics':
                     if user['role'] not in MANAGE and (user['role'] not in ('owner','employee') or d.get('kind')!='Опрос сотрудников'):return self.error(403,'Эта часть диагностики доступна консультанту.')
-                    c.execute('INSERT INTO diagnostics(kind,question,result,uid,day) VALUES(?,?,?,?,?)',(enumval(d,'kind',['Стейкхолдеры','Опрос сотрудников','ИТ/ИБ','Рабочая группа']),textval(d,'question',400,True),textval(d,'result',3000,True),user['id'],now()))
+                    c.execute('INSERT INTO diagnostics(kind,question,result,uid,day) VALUES(?,?,?,?,?)',(enumval(d,'kind',['Руководители','Опрос сотрудников','ИТ/ИБ','Рабочая группа','Производственная цепочка']),textval(d,'question',400,True),textval(d,'result',3000,True),user['id'],now()))
                     c.commit();return self.respond(201,{'ok':True})
                 if p=='/api/program':
                     if user['role'] not in MANAGE:return self.error(403,'Журнал программы доступен консультанту.')
-                    kind=enumval(d,'kind',['Созвон','Экспертная поддержка'])
-                    group=enumval(d,'group_name',['Группа 1','Группа 2','Группа 3','Общее'])
+                    plan=modules.project(c)
+                    if 'support' not in modules.PRODUCTS[plan['product']]:return self.error(409,'Сопровождение входит только в «Комплекс».')
+                    kind=enumval(d,'kind',['Встреча','Экспертная поддержка'])
+                    group=enumval(d,'group_name',['Общее']+[f'Группа {i+1}' for i in range(plan['groups'])])
                     month=number(d,'month',3,1)
                     if month!=int(month):raise ValueError('Месяц — целое число.')
                     date=dayval(d,'date');minutes=number(d,'minutes',600,1)
@@ -280,16 +295,15 @@ class Handler(BaseHTTPRequestHandler):
                     if date>today():raise ValueError('Укажите дату проведенной работы, не будущую.')
                     # Lock before checking limits to avoid concurrent oversubscription.
                     c.execute('BEGIN IMMEDIATE')
-                    if kind=='Созвон':
-                        if month not in (2,3):raise ValueError('Включенные созвоны относятся к месяцу 2 или 3.')
-                        if c.execute("SELECT COUNT(*) FROM program_log WHERE kind='Созвон'").fetchone()[0]>=4:return self.error(409,'Лимит включенных созвонов (4) исчерпан; дополнительная работа согласуется отдельно.')
+                    if kind=='Встреча':
+                        if c.execute("SELECT COUNT(*) FROM program_log WHERE kind='Встреча'").fetchone()[0]>=plan['calls']:return self.error(409,f"Лимит встреч ({plan['calls']}) исчерпан. Дополнительная работа согласуется отдельно.")
                     else:
                         used=c.execute("SELECT COALESCE(SUM(minutes),0) FROM program_log WHERE kind='Экспертная поддержка'").fetchone()[0]
-                        if used+minutes>600:return self.error(409,'Лимит включенной экспертной поддержки (10 часов) исчерпан; дополнительная работа согласуется отдельно.')
-                    c.execute('INSERT INTO program_log(kind,group_name,month,date,minutes,note,uid) VALUES(?,?,?,?,?,?,?)',(kind,group,int(month),date,int(minutes),textval(d,'note',2000,True),user['id']))
+                        if used+minutes>plan['hours']*60:return self.error(409,f"Лимит экспертной поддержки ({plan['hours']} ч) исчерпан. Дополнительная работа согласуется отдельно.")
+                    c.execute('INSERT INTO program_log(kind,group_name,month,date,minutes,note,uid,people,actions) VALUES(?,?,?,?,?,?,?,?,?)',(kind,group,int(month),date,int(minutes),textval(d,'note',2000,True),user['id'],textval(d,'people',300),modules.actions(sys.modules[__name__],c,user,d,date)))
                     c.commit();return self.respond(201,{'ok':True})
                 if p=='/api/labs':
-                    c.execute('INSERT INTO labs(scenario,uid,response,day) VALUES(?,?,?,?)',(enumval(d,'scenario',[s['id'] for s in SCENARIOS]),user['id'],textval(d,'response',3000,True),now()))
+                    c.execute('INSERT INTO labs(scenario,uid,response,day,selfcheck) VALUES(?,?,?,?,?)',(enumval(d,'scenario',[s['id'] for s in SCENARIOS if s['exercise']]),user['id'],textval(d,'response',3000,True),now(),textval(d,'selfcheck',100)))
                     c.commit();return self.respond(201,{'ok':True})
                 return self.error(404,'Не найдено.')
         except sqlite3.IntegrityError:return self.error(409,'Запись с такими данными уже существует или ссылка недопустима.')
@@ -297,7 +311,7 @@ class Handler(BaseHTTPRequestHandler):
     def card_values(self,c,d):
         uid=d.get('owner')
         if type(uid) is not int or not c.execute("SELECT id FROM users WHERE id=? AND role IN ('employee','owner','consultant','admin')",(uid,)).fetchone():raise ValueError('Укажите допустимого владельца.')
-        return (textval(d,'title',180,True),enumval(d,'function',FUNCTIONS),uid,textval(d,'task',4000,True),textval(d,'tool',300),textval(d,'data',2000),textval(d,'criteria',2000,True),enumval(d,'status',STATUSES),dayval(d,'due'),number(d,'baseline_minutes',100000),number(d,'baseline_quality',100),number(d,'volume'),textval(d,'blocker'),textval(d,'next'),number({'hourly_cost':d.get('hourly_cost',0)},'hourly_cost',1e7))
+        return (textval(d,'title',180,True),enumval(d,'function',FUNCTIONS),uid,textval(d,'task',4000,True),textval(d,'tool',300),textval(d,'data',2000),textval(d,'criteria',2000,True),enumval(d,'status',STATUSES),dayval(d,'due'),number(d,'baseline_minutes',100000),number(d,'baseline_quality',100),number(d,'volume'),textval(d,'blocker'),textval(d,'next'),number({'hourly_cost':d.get('hourly_cost',0)},'hourly_cost',1e7),number({'plan_minutes':d.get('plan_minutes',0)},'plan_minutes',100000),number({'plan_adoption':d.get('plan_adoption',0)},'plan_adoption',100))
 def cli():
     global DATABASE,DEMO,SECURE
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--db',type=Path,default=Path(os.environ.get('QW_DB',str(DATABASE))));sub=p.add_subparsers(dest='command',required=True)
